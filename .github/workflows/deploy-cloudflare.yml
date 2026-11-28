@@ -1,0 +1,100 @@
+name: Deploy BotBooking to Cloudflare
+
+on:
+  workflow_dispatch:
+    inputs:
+      worker_url:
+        description: "Полный URL Worker, например https://botbooking.<subdomain>.workers.dev"
+        required: true
+        type: string
+      business_name:
+        description: "Название салона"
+        required: true
+        type: string
+      timezone:
+        description: "Часовой пояс салона, например Europe/Stockholm"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Validate required secrets
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          D1_ID: ${{ secrets.D1_DATABASE_ID }}
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          OWNER_ID: ${{ secrets.TELEGRAM_OWNER_ID }}
+        run: |
+          test -n "$CF_TOKEN" || (echo "Missing CLOUDFLARE_API_TOKEN" && exit 1)
+          test -n "$CF_ACCOUNT" || (echo "Missing CLOUDFLARE_ACCOUNT_ID" && exit 1)
+          test -n "$D1_ID" || (echo "Missing D1_DATABASE_ID" && exit 1)
+          test -n "$TG_TOKEN" || (echo "Missing TELEGRAM_BOT_TOKEN" && exit 1)
+          test -n "$OWNER_ID" || (echo "Missing TELEGRAM_OWNER_ID" && exit 1)
+
+      - name: Install Wrangler
+        run: npm install --global wrangler@4
+
+      - name: Inject D1 database ID into deployment config
+        env:
+          D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          path = Path("wrangler.toml")
+          content = path.read_text()
+          placeholder = "REPLACE_WITH_D1_DATABASE_ID"
+          if placeholder not in content:
+              raise SystemExit("Expected D1 placeholder was not found; refusing to alter config.")
+          path.write_text(content.replace(placeholder, os.environ["D1_DATABASE_ID"], 1))
+          PY
+
+      - name: Apply D1 migrations
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: wrangler d1 migrations apply botbooking --remote
+
+      - name: Store Telegram token as Worker secret
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: printf '%s' "$TELEGRAM_BOT_TOKEN" | wrangler secret put BOT_TOKEN --name botbooking
+
+      - name: Deploy Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TELEGRAM_OWNER_ID: ${{ secrets.TELEGRAM_OWNER_ID }}
+          BUSINESS_NAME: ${{ inputs.business_name }}
+          TIMEZONE: ${{ inputs.timezone }}
+        run: |
+          wrangler deploy --var "OWNER_ID:$TELEGRAM_OWNER_ID" --var "BUSINESS_NAME:$BUSINESS_NAME" --var "TIMEZONE:$TIMEZONE"
+
+      - name: Register Telegram webhook
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          WORKER_URL: ${{ inputs.worker_url }}
+        run: |
+          case "$WORKER_URL" in
+            https://*.workers.dev|https://*) ;;
+            *) echo "WORKER_URL must be an https URL"; exit 1 ;;
+          esac
+          curl --fail-with-body --silent --show-error \
+            --request POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/setWebhook" \
+            --data-urlencode "url=${WORKER_URL%/}"
