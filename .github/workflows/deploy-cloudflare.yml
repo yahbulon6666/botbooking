@@ -69,13 +69,6 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: wrangler d1 migrations apply botbooking --remote
 
-      - name: Store Telegram token as Worker secret
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-        run: printf '%s' "$TELEGRAM_BOT_TOKEN" | wrangler secret put BOT_TOKEN --name botbooking
-
       - name: Deploy Worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -85,6 +78,13 @@ jobs:
           TIMEZONE: ${{ inputs.timezone }}
         run: |
           wrangler deploy --var "OWNER_ID:$TELEGRAM_OWNER_ID" --var "BUSINESS_NAME:$BUSINESS_NAME" --var "TIMEZONE:$TIMEZONE"
+
+      - name: Store Telegram token as Worker secret
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: printf '%s' "$TELEGRAM_BOT_TOKEN" | wrangler secret put BOT_TOKEN --name botbooking
 
       - name: Register Telegram webhook
         env:
