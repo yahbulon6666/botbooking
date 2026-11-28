@@ -1,155 +1,52 @@
+import { listMasters, getMasterSlots, assertMasterCanTakeBooking, getMasterAvailability, setMasterDay, addMasterAbsence, removeMasterAbsence, isoWeekday } from "./master-schedule.js";
+
 const API = "https://api.telegram.org";
-const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
-const esc = (s = "") => String(s).replace(/[&&lt;&gt;"]/g, c => ({ "&": "&amp;", "&lt;": "&lt;", "&gt;": "&gt;", '"': "&quot;" }[c]));
-async function tg(token, method, body) {
-  const r = await fetch(`${API}/bot${token}/${method}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-  return r.json();
+const json = (data, status=200) => new Response(JSON.stringify(data), {status,headers:{"content-type":"application/json"}});
+const esc = (s="") => String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+async function tg(env,method,body){const r=await fetch(`${API}/bot${env.BOT_TOKEN}/${method}`,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});const d=await r.json();if(!d.ok)throw new Error(d.description||"TELEGRAM_API_ERROR");return d.result;}
+async function send(env,chatId,text,extra={}){return tg(env,"sendMessage",{chat_id:chatId,text, ...extra});}
+const kb = rows => ({reply_markup:{inline_keyboard:rows}});
+const owner = (env,msg) => Boolean(env.OWNER_ID)&&String(msg.from.id)===String(env.OWNER_ID);
+async function session(env,id){const r=await env.DB.prepare("SELECT step,data FROM sessions WHERE telegram_user_id=?").bind(String(id)).first();if(!r)return{step:"idle",data:{}};try{return{step:r.step,data:JSON.parse(r.data||"{}")};}catch{return{step:"idle",data:{}};}}
+async function save(env,id,step,data){await env.DB.prepare("INSERT INTO sessions(telegram_user_id,step,data,updated_at) VALUES(?,?,?,CURRENT_TIMESTAMP) ON CONFLICT(telegram_user_id) DO UPDATE SET step=excluded.step,data=excluded.data,updated_at=CURRENT_TIMESTAMP").bind(String(id),step,JSON.stringify(data)).run();}
+async function clear(env,id){await env.DB.prepare("DELETE FROM sessions WHERE telegram_user_id=?").bind(String(id)).run();}
+function mins(s){if(!/^([01]\d|2[0-3]):[0-5]\d$/.test(s||""))throw new Error("Неверное время. Формат ЧЧ:ММ.");const [h,m]=s.split(":").map(Number);return h*60+m;}
+function hm(n){return String(Math.floor(n/60)).padStart(2,"0")+":"+String(n%60).padStart(2,"0");}
+function localDate(d,tz){const parts=new Intl.DateTimeFormat("en-CA",{timeZone:tz,year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(d);const o=Object.fromEntries(parts.map(p=>[p.type,p.value]));return `${o.year}-${o.month}-${o.day}`;}
+function dateLabel(date,tz){return new Intl.DateTimeFormat("ru-RU",{timeZone:tz,weekday:"short",day:"numeric",month:"short"}).format(new Date(date+"T12:00:00Z"));}
+function localClock(d,tz){const p=new Intl.DateTimeFormat("en-GB",{timeZone:tz,hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).format(d);return p;}
+async function getServices(env){const {results=[]}=await env.DB.prepare("SELECT id,name,price,duration_minutes FROM services WHERE active=1 ORDER BY id").all();return results;}
+async function begin(env,chat,id){const sv=await getServices(env);if(!sv.length)return send(env,chat,"Пока нет доступных услуг. Напишите администратору.");await save(env,id,"service",{});return send(env,chat,"Выберите услугу:",kb(sv.map(s=>[{text:`${s.name} · ${s.price? s.price+"":"цена по запросу"}`,callback_data:`svc:${s.id}`}]).concat([[{text:"Отмена",callback_data:"cancel"}]])));}
+async function chooseMaster(env,chat,id,service){const masters=await listMasters(env.DB);if(!masters.length)return send(env,chat,"Пока нет активных мастеров. Запись временно недоступна.");await save(env,id,"master",{service});return send(env,chat,"К кому хотите записаться?",kb([[{text:"Любой свободный мастер",callback_data:"master:any"}],...masters.map(m=>[{text:m.name,callback_data:`master:${m.id}`}]),[{text:"Отмена",callback_data:"cancel"}]]));}
+async function chooseDate(env,chat,id,data){const tz=env.TIMEZONE||"Europe/Prague",rows=[],base=localDate(new Date(),tz);for(let i=0;i<14;i++){const d=new Date(base+"T12:00:00Z");d.setUTCDate(d.getUTCDate()+i);const date=localDate(d,tz);rows.push([{text:i===0?"Сегодня":i===1?"Завтра":dateLabel(date,tz),callback_data:`day:${date}`}]);}await save(env,id,"date",data);return send(env,chat,"Выберите день:",kb(rows.concat([[{text:"Назад",callback_data:"back:master"},{text:"Отмена",callback_data:"cancel"}]])));}
+async function chooseSlot(env,chat,id,data,date){const svc=await env.DB.prepare("SELECT id,name,duration_minutes FROM services WHERE id=? AND active=1").bind(data.service).first();if(!svc)return send(env,chat,"Услуга больше недоступна. Начните заново: /book");const masters=data.master==="any"?await listMasters(env.DB):await env.DB.prepare("SELECT id,name FROM masters WHERE id=? AND active=1").bind(Number(data.master)).all().then(x=>x.results||[]);const rows=[];for(const m of masters){const slots=await getMasterSlots(env.DB,m.id,date,Number(svc.duration_minutes),Math.max(5,Number(env.SLOT_STEP_MINUTES||30)));for(const t of slots){const start=`${date}T${t}:00`;const end=`${date}T${hm(mins(t)+Number(svc.duration_minutes))}:00`;const tz=env.TIMEZONE||"Europe/Prague",today=localDate(new Date(),tz),now=localClock(new Date(),tz);if(date<today||(date===today&&t<=now))continue;rows.push({m,t,start,end});}}
+if(!rows.length)return send(env,chat,"На этот день свободного времени нет. Выберите другую дату: /book");rows.sort((a,b)=>a.start.localeCompare(b.start)||a.m.name.localeCompare(b.m.name));await save(env,id,"name",{...data,date});const buttons=rows.slice(0,90).map(x=>[{text:`${x.t} · ${x.m.name}`,callback_data:`slot:${x.m.id}:${x.t.replace(":","")}`}]);buttons.push([{text:"Другая дата",callback_data:"back:date"},{text:"Отмена",callback_data:"cancel"}]);return send(env,chat,"Свободное время. Выберите мастера и время:",kb(buttons));}
+async function callback(env,q){const chat=q.message.chat.id,id=q.from.id,v=q.data||"";await tg(env,"answerCallbackQuery",{callback_query_id:q.id});if(v==="cancel"){await clear(env,id);return send(env,chat,"Запись отменена. Начать заново: /book");}const s=await session(env,id);
+if(v.startsWith("svc:")){const service=Number(v.slice(4));const exists=await env.DB.prepare("SELECT id FROM services WHERE id=? AND active=1").bind(service).first();if(!exists)return send(env,chat,"Услуга не найдена. /book");return chooseMaster(env,chat,id,service);}
+if(v.startsWith("master:")){const val=v.slice(7);if(val!=="any"&&!/^\d+$/.test(val))return;return chooseDate(env,chat,id,{...s.data,master:val});}
+if(v.startsWith("day:"))return chooseSlot(env,chat,id,s.data,v.slice(4));
+if(v==="back:master")return chooseMaster(env,chat,id,s.data.service);
+if(v==="back:date")return chooseDate(env,chat,id,s.data);
+if(v.startsWith("slot:")){const [,master,rawTime]=v.split(":");if(!/^\d{4}$/.test(rawTime||""))return send(env,chat,"Ошибка выбора времени. Начните заново: /book");const time=rawTime.slice(0,2)+":"+rawTime.slice(2);await save(env,id,"name",{...s.data,master:Number(master),time});return send(env,chat,"Как вас зовут?");}
+if(v.startsWith("mycancel:")){const bid=Number(v.slice(9));const r=await env.DB.prepare("UPDATE bookings SET status='cancelled' WHERE id=? AND telegram_user_id=? AND status='confirmed'").bind(bid,String(id)).run();return send(env,chat,r.meta?.changes?"Ваша запись отменена.":"Активная запись не найдена.");}
 }
-async function send(env, chatId, text, extra = {}) {
-  return tg(env.BOT_TOKEN, "sendMessage", { chat_id: chatId, text, ...extra });
+async function ownerCmd(env,msg,cmd){const chat=msg.chat.id;if(!owner(env,msg))return send(env,chat,"Команда доступна только владельцу.");
+if(cmd==="/today"){const today=localDate(new Date(),env.TIMEZONE||"Europe/Prague");const {results=[]}=await env.DB.prepare("SELECT b.id,b.customer_name,b.phone,b.service_name,b.starts_at,b.status,m.name master FROM bookings b LEFT JOIN masters m ON m.id=b.master_id WHERE substr(b.starts_at,1,10)=? ORDER BY b.starts_at").bind(today).all();return send(env,chat,results.length?"Записи на сегодня:\n"+results.map(b=>`#${b.id} · ${b.starts_at.slice(11,16)} · ${b.customer_name} · ${b.service_name} · ${b.master||"мастер не назначен"} · ${b.phone} · ${b.status}`).join("\n"):"На сегодня записей нет.");}
+if(cmd==="/services"){const a=await getServices(env);return send(env,chat,a.map(x=>`#${x.id} ${x.name} — ${x.price}, ${x.duration_minutes} мин.`).join("\n")||"Услуг пока нет.");}
+if(cmd==="/masters"){const a=await listMasters(env.DB);return send(env,chat,a.map(x=>`#${x.id} ${x.name} — ${x.description||"без описания"}`).join("\n")||"Мастеров нет.");}
+if(cmd==="/ondate"){const date=msg.text.trim().split(/\s+/)[1];if(!/^\d{4}-\d{2}-\d{2}$/.test(date||""))return send(env,chat,"Формат: /ondate YYYY-MM-DD");const {results=[]}=await env.DB.prepare("SELECT b.id,b.customer_name,b.phone,b.service_name,b.starts_at,b.status,m.name master FROM bookings b LEFT JOIN masters m ON m.id=b.master_id WHERE substr(b.starts_at,1,10)=? ORDER BY b.starts_at").bind(date).all();return send(env,chat,results.length?`Записи на ${date}:\n`+results.map(b=>`#${b.id} · ${b.starts_at.slice(11,16)} · ${b.customer_name} · ${b.service_name} · ${b.master||"мастер не назначен"} · ${b.phone} · ${b.status}`).join("\n"):"На эту дату записей нет.");}
+if(cmd==="/helpadmin")return send(env,chat,"Команды владельца:\n/addmaster Имя | Описание\n/masters — список мастеров\n/schedule ID ДЕНЬ ЧЧ:ММ ЧЧ:ММ (день 1=пн…7=вс)\n/schedule ID ДЕНЬ off — выходной\n/absence ID YYYY-MM-DD YYYY-MM-DD Причина | примечание\n/absences ID — периоды отсутствия\n/delabsence ID — удалить отсутствие\n/addservice Название | Цена | Минуты\n/services — услуги\n/today — записи сегодня\n/cancel ID — отменить запись");
+if(msg.text.startsWith("/addmaster ")){const p=msg.text.slice(11).split("|").map(x=>x.trim());if(!p[0]||p[0].length>80)return send(env,chat,"Формат: /addmaster Имя | Описание");const r=await env.DB.prepare("INSERT INTO masters(name,description) VALUES(?,?)").bind(p[0],p[1]||"").run();return send(env,chat,`Мастер добавлен: #${r.meta.last_row_id} ${p[0]}. Теперь настройте график через /schedule.`);}
+if(msg.text.startsWith("/schedule ")){const p=msg.text.trim().split(/\s+/);if(p.length!==4&&p.length!==5)return send(env,chat,"Формат: /schedule ID ДЕНЬ ЧЧ:ММ ЧЧ:ММ или /schedule ID ДЕНЬ off");const mid=Number(p[1]),day=Number(p[2]);if(!mid||day<1||day>7)return send(env,chat,"Проверьте ID мастера и день (1=понедельник … 7=воскресенье).");const m=await env.DB.prepare("SELECT id FROM masters WHERE id=? AND active=1").bind(mid).first();if(!m)return send(env,chat,"Мастер не найден.");if(p[3].toLowerCase()==="off"){await setMasterDay(env.DB,mid,day,false,"09:00","19:00");return send(env,chat,"Выходной сохранён.");}if(p.length!==5)return send(env,chat,"Нужно указать время начала и окончания.");await setMasterDay(env.DB,mid,day,true,p[3],p[4]);return send(env,chat,"Рабочее время сохранено.");}
+if(msg.text.startsWith("/absence ")){const [head,...tail]=msg.text.slice(9).split("|");const p=head.trim().split(/\s+/);if(p.length!==4)return send(env,chat,"Формат: /absence ID YYYY-MM-DD YYYY-MM-DD Причина | примечание");const [mid,start,end,reason]=p;const master=await env.DB.prepare("SELECT id FROM masters WHERE id=?").bind(Number(mid)).first();if(!master)return send(env,chat,"Мастер не найден.");await addMasterAbsence(env.DB,Number(mid),start,end,reason,tail.join("|").trim());const affected=await env.DB.prepare("SELECT COUNT(*) n FROM bookings WHERE master_id=? AND status='confirmed' AND substr(starts_at,1,10) BETWEEN ? AND ?").bind(Number(mid),start,end).first();return send(env,chat,`Отсутствие добавлено. Активных записей в этот период: ${affected?.n||0}. Проверьте их по датам командой /ondate YYYY-MM-DD и свяжитесь с клиентами для согласования переноса.`);}
+if(msg.text.startsWith("/absences ")){const mid=Number(msg.text.split(/\s+/)[1]);const {results=[]}=await env.DB.prepare("SELECT id,start_date,end_date,reason,note FROM master_absences WHERE master_id=? ORDER BY start_date").bind(mid).all();return send(env,chat,results.map(a=>`#${a.id} ${a.start_date}—${a.end_date}: ${a.reason} ${a.note}`).join("\n")||"Отсутствий нет.");}
+if(msg.text.startsWith("/delabsence ")){const aid=Number(msg.text.split(/\s+/)[1]);if(!aid)return send(env,chat,"Формат: /delabsence ID");await removeMasterAbsence(env.DB,aid);return send(env,chat,"Период отсутствия удалён.");}
+if(msg.text.startsWith("/addservice ")){const p=msg.text.slice(12).split("|").map(x=>x.trim());if(p.length<3||!p[0]||!Number.isFinite(Number(p[2]))||Number(p[2])<5||Number(p[2])>1440)return send(env,chat,"Формат: /addservice Название | Цена | Длительность_в_минутах");await env.DB.prepare("INSERT INTO services(name,price,duration_minutes) VALUES(?,?,?)").bind(p[0],p[1],Number(p[2])).run();return send(env,chat,"Услуга добавлена.");}
+if(cmd==="/cancel"&&/^\/cancel\s+\d+/.test(msg.text)){const id=Number(msg.text.split(/\s+/)[1]);const r=await env.DB.prepare("UPDATE bookings SET status='cancelled' WHERE id=? AND status='confirmed'").bind(id).run();return send(env,chat,r.meta?.changes?"Запись отменена.":"Активная запись не найдена.");}
 }
-async function session(env, userId) {
-  const row = await env.DB.prepare("SELECT step, data FROM sessions WHERE telegram_user_id=?").bind(String(userId)).first();
-  return row ? { step: row.step, data: JSON.parse(row.data || "{}") } : { step: "idle", data: {} };
-}
-async function saveSession(env, userId, step, data = {}) {
-  await env.DB.prepare("INSERT INTO sessions(telegram_user_id,step,data,updated_at) VALUES(?,?,?,CURRENT_TIMESTAMP) ON CONFLICT(telegram_user_id) DO UPDATE SET step=excluded.step,data=excluded.data,updated_at=CURRENT_TIMESTAMP").bind(String(userId), step, JSON.stringify(data)).run();
-}
-async function clearSession(env, userId) {
-  await env.DB.prepare("DELETE FROM sessions WHERE telegram_user_id=?").bind(String(userId)).run();
-}
-function keyboard(rows) { return { reply_markup: { inline_keyboard: rows } }; }
-function localDate(d, tz) {
-  return new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).format(d);
-}
-function dateLabel(date, tz) {
-  const d = new Date(date + "T12:00:00Z");
-  return new Intl.DateTimeFormat("ru-RU", { timeZone: tz, weekday: "short", day: "numeric", month: "short" }).format(d);
-}
-function minutes(hm) { const [h,m] = hm.split(":").map(Number); return h*60+m; }
-function hm(n) { return String(Math.floor(n/60)).padStart(2,"0")+":"+String(n%60).padStart(2,"0"); }
-async function services(env) {
-  const { results } = await env.DB.prepare("SELECT id,name,price,duration_minutes FROM services WHERE active=1 ORDER BY id").all();
-  return results || [];
-}
-async function startBooking(env, chatId, userId) {
-  const list = await services(env);
-  if (!list.length) return send(env, chatId, "Пока нет доступных услуг. Напишите владельцу бизнеса.");
-  await saveSession(env, userId, "service", {});
-  return send(env, chatId, "Выберите услугу:", keyboard(list.map(s => [{ text: `${s.name} · ${s.price || "цена по запросу"}`, callback_data: `svc:${s.id}` }]).concat([[{ text: "Отмена", callback_data: "cancel" }]])));
-}
-async function chooseDate(env, chatId, userId, service) {
-  const tz = env.TIMEZONE || "Europe/Prague";
-  const rows = [];
-  for (let i=0;i&lt;8;i++) {
-    const d = new Date(Date.now()+i*86400000);
-    const date = localDate(d,tz);
-    rows.push([{ text: i===0 ? "Сегодня" : i===1 ? "Завтра" : dateLabel(date,tz), callback_data: `day:${date}` }]);
-  }
-  await saveSession(env,userId,"date",{service});
-  return send(env,chatId,"Выберите день:",keyboard(rows.concat([[{text:"Отмена",callback_data:"cancel"}]])));
-}
-async function chooseTime(env, chatId, userId, data, date) {
-  const svc = await env.DB.prepare("SELECT id,name,price,duration_minutes FROM services WHERE id=? AND active=1").bind(data.service).first();
-  if (!svc) return send(env,chatId,"Услуга больше недоступна. Начните заново: /book");
-  const open = minutes(env.OPEN_TIME || "09:00"), close = minutes(env.CLOSE_TIME || "19:00");
-  const step = Math.max(15, Number(env.SLOT_STEP_MINUTES || 30));
-  const { results } = await env.DB.prepare("SELECT starts_at,ends_at FROM bookings WHERE substr(starts_at,1,10)=? AND status='confirmed'").bind(date).all();
-  const busy = results || [];
-  const slots = [];
-  for (let t=open;t+svc.duration_minutes&lt;=close;t+=step) {
-    const start = `${date}T${hm(t)}:00`;
-    const end = `${date}T${hm(t+svc.duration_minutes)}:00`;
-    if (!busy.some(b => start &lt; b.ends_at && end &gt; b.starts_at)) slots.push(hm(t));
-  }
-  if (!slots.length) return send(env,chatId,"На этот день свободного времени нет. Выберите другую дату: /book");
-  await saveSession(env,userId,"name",{service:svc.id,date});
-  return send(env,chatId,"Свободное время. Выберите удобное:",keyboard(slots.map(t=>[{text:t,callback_data:`time:${t}`}]).concat([[{text:"Отмена",callback_data:"cancel"}]])));
-}
-async function handleCallback(env, q) {
-  const chatId=q.message.chat.id, userId=q.from.id, value=q.data || "";
-  await tg(env.BOT_TOKEN,"answerCallbackQuery",{callback_query_id:q.id});
-  if (value==="cancel") { await clearSession(env,userId); return send(env,chatId,"Запись отменена. Чтобы начать снова, нажмите /book."); }
-  const s=await session(env,userId);
-  if (value.startsWith("svc:")) {
-    const id=Number(value.slice(4));
-    const svc=await env.DB.prepare("SELECT id,name,price,duration_minutes FROM services WHERE id=? AND active=1").bind(id).first();
-    if (!svc) return send(env,chatId,"Услуга не найдена. Нажмите /book.");
-    return chooseDate(env,chatId,userId,svc.id);
-  }
-  if (value.startsWith("day:")) return chooseTime(env,chatId,userId,s.data,value.slice(4));
-  if (value.startsWith("time:")) {
-    const time=value.slice(5);
-    await saveSession(env,userId,"name",{...s.data,time});
-    return send(env,chatId,"Как вас зовут?");
-  }
-}
-async function ownerCommand(env, msg, command) {
-  const chatId=msg.chat.id, owner=String(env.OWNER_ID||"");
-  if (!owner || String(msg.from.id)!==owner) return send(env,chatId,"Эта команда доступна только владельцу.");
-  if (command==="/today") {
-    const today=localDate(new Date(),env.TIMEZONE||"Europe/Prague");
-    const {results}=await env.DB.prepare("SELECT id,customer_name,phone,service_name,starts_at,status FROM bookings WHERE substr(starts_at,1,10)=? ORDER BY starts_at").bind(today).all();
-    return send(env,chatId,(results||[]).length ? "Записи на сегодня:\n"+results.map(b=>`#${b.id} · ${b.starts_at.slice(11,16)} · ${b.customer_name} · ${b.service_name} · ${b.phone} · ${b.status}`).join("\n") : "На сегодня записей нет.");
-  }
-  if (command==="/services") {
-    const list=await services(env);
-    return send(env,chatId,list.map(s=>`#${s.id} ${s.name} — ${s.price}, ${s.duration_minutes} мин.`).join("\n")||"Услуг пока нет.");
-  }
-  if (msg.text.startsWith("/addservice ")) {
-    const parts=msg.text.slice(11).split("|").map(x=>x.trim());
-    if (parts.length&lt;3 || !parts[0] || !Number(parts[2])) return send(env,chatId,"Формат: /addservice Название | Цена | Длительность_в_минутах");
-    await env.DB.prepare("INSERT INTO services(name,price,duration_minutes) VALUES(?,?,?)").bind(parts[0],parts[1],Number(parts[2])).run();
-    return send(env,chatId,"Услуга добавлена.");
-  }
-  if (msg.text.startsWith("/cancel ")) {
-    const id=Number(msg.text.split(/\s+/)[1]);
-    if (!id) return send(env,chatId,"Формат: /cancel НОМЕР");
-    const r=await env.DB.prepare("UPDATE bookings SET status='cancelled' WHERE id=? AND status='confirmed'").bind(id).run();
-    return send(env,chatId,r.meta?.changes ? "Запись отменена." : "Активная запись с таким номером не найдена.");
-  }
-}
-async function handleMessage(env,msg) {
-  const chatId=msg.chat.id, userId=msg.from.id, text=msg.text||"";
-  if (text.startsWith("/start") || text==="/help") return send(env,chatId,`Здравствуйте! Это онлайн-запись в «${env.BUSINESS_NAME||"наш бизнес"}».\n\n/book — записаться\n/help — помощь`);
-  if (text==="/book") return startBooking(env,chatId,userId);
-  if (text==="/myid") return send(env,chatId,`Ваш Telegram ID: ${userId}`);
-  if (text.startsWith("/today") || text.startsWith("/services") || text.startsWith("/addservice") || text.startsWith("/cancel ")) return ownerCommand(env,msg,text.split(" ")[0]);
-  const s=await session(env,userId);
-  if (s.step==="name") {
-    if (text.length&lt;2 || text.length&gt;80) return send(env,chatId,"Напишите имя (от 2 до 80 символов).");
-    return saveSession(env,userId,"phone",{...s.data,name:text.trim()}).then(()=>send(env,chatId,"Оставьте номер телефона для подтверждения записи."));
-  }
-  if (s.step==="phone") {
-    const phone=text.trim();
-    if (!/^[+()\d\s-]{7,24}$/.test(phone)) return send(env,chatId,"Пожалуйста, отправьте номер телефона в обычном формате.");
-    const svc=await env.DB.prepare("SELECT id,name,price,duration_minutes FROM services WHERE id=?").bind(s.data.service).first();
-    if (!svc) { await clearSession(env,userId); return send(env,chatId,"Услуга не найдена. Начните заново: /book"); }
-    const start=`${s.data.date}T${s.data.time}:00`;
-    const end=`${s.data.date}T${hm(minutes(s.data.time)+svc.duration_minutes)}:00`;
-    const clash=await env.DB.prepare("SELECT id FROM bookings WHERE status='confirmed' AND starts_at &lt; ? AND ends_at &gt; ? LIMIT 1").bind(end,start).first();
-    if (clash) { await clearSession(env,userId); return send(env,chatId,"К сожалению, это время уже заняли. Выберите другое: /book"); }
-    const ins=await env.DB.prepare("INSERT INTO bookings(telegram_user_id,customer_name,phone,service_id,service_name,price,starts_at,ends_at) VALUES(?,?,?,?,?,?,?,?)").bind(String(userId),s.data.name,phone,svc.id,svc.name,svc.price,start,end).run();
-    await clearSession(env,userId);
-    await send(env,chatId,`Готово! Вы записаны.\n\nНомер: #${ins.meta.last_row_id}\nУслуга: ${svc.name}\nДата: ${s.data.date}\nВремя: ${s.data.time}\nИмя: ${s.data.name}\nТелефон: ${phone}`);
-    if (env.OWNER_ID) await send(env,env.OWNER_ID,`Новая запись #${ins.meta.last_row_id}\n${s.data.date} ${s.data.time}\n${svc.name}\n${s.data.name} · ${phone}`);
-    return;
-  }
-  return send(env,chatId,"Чтобы записаться, нажмите /book.");
-}
-export default {
-  async fetch(request,env) {
-    if (request.method==="GET") return new Response("BotBooking is running.");
-    if (request.method!=="POST") return new Response("Method not allowed",{status:405});
-    if (!env.BOT_TOKEN || !env.DB) return json({ok:false,error:"Missing BOT_TOKEN or DB binding"},500);
-    try {
-      const update=await request.json();
-      if (update.callback_query) await handleCallback(env,update.callback_query);
-      else if (update.message) await handleMessage(env,update.message);
-      return json({ok:true});
-    } catch (e) {
-      console.error("BotBooking error",e);
-      return json({ok:false},200);
-    }
-  }
-};
+async function myBookings(env,msg){const {results=[]}=await env.DB.prepare("SELECT id,service_name,starts_at,status FROM bookings WHERE telegram_user_id=? ORDER BY starts_at DESC LIMIT 10").bind(String(msg.from.id)).all();if(!results.length)return send(env,msg.chat.id,"У вас пока нет записей.");for(const b of results){await send(env,msg.chat.id,`#${b.id} · ${b.service_name}\n${b.starts_at.replace("T"," ")}\nСтатус: ${b.status}`,b.status==="confirmed"?kb([[{text:"Отменить запись",callback_data:`mycancel:${b.id}`}] ]):{});}}
+async function message(env,msg){const chat=msg.chat.id,id=msg.from.id,text=msg.text||"",cmd=text.split(/\s+/)[0].split("@")[0];if(cmd==="/start"||cmd==="/help")return send(env,chat,`Добро пожаловать в «${esc(env.BUSINESS_NAME||"онлайн-запись")}»!\n\nВыберите действие:\n/book — записаться\n/mybookings — мои записи\n/help — помощь`,kb([[{text:"Записаться",callback_data:"start:book"}],[{text:"Мои записи",callback_data:"start:mine"}]]));if(cmd==="/book")return begin(env,chat,id);if(cmd==="/mybookings")return myBookings(env,msg);if(cmd==="/myid")return send(env,chat,`Ваш Telegram ID: ${id}`);if(["/today","/services","/masters","/ondate","/helpadmin","/addmaster","/schedule","/absence","/absences","/delabsence","/addservice","/cancel"].includes(cmd))return ownerCmd(env,msg,cmd);
+const s=await session(env,id);if(s.step==="name"){if(text.trim().length<2||text.trim().length>80)return send(env,chat,"Введите имя от 2 до 80 символов.");await save(env,id,"phone",{...s.data,name:text.trim()});return send(env,chat,"Отправьте номер телефона для подтверждения записи.");}
+if(s.step==="phone"){const phone=text.trim();if(!/^[+()\d\s-]{7,24}$/.test(phone))return send(env,chat,"Проверьте номер телефона и отправьте его ещё раз.");const svc=await env.DB.prepare("SELECT id,name,price,duration_minutes FROM services WHERE id=? AND active=1").bind(s.data.service).first();if(!svc){await clear(env,id);return send(env,chat,"Услуга больше недоступна. /book");}const start=`${s.data.date}T${s.data.time}:00`,end=`${s.data.date}T${hm(mins(s.data.time)+Number(svc.duration_minutes))}:00`;try{await assertMasterCanTakeBooking(env.DB,s.data.master,start,end);const ins=await env.DB.prepare("INSERT INTO bookings(telegram_user_id,customer_name,phone,service_id,service_name,price,starts_at,ends_at,master_id) VALUES(?,?,?,?,?,?,?,?,?)").bind(String(id),s.data.name,phone,svc.id,svc.name,svc.price,start,end,s.data.master).run();await clear(env,id);const master=await env.DB.prepare("SELECT name FROM masters WHERE id=?").bind(s.data.master).first();await send(env,chat,`Вы успешно записаны!\n\nНомер: #${ins.meta.last_row_id}\nУслуга: ${svc.name}\nМастер: ${master?.name||"—"}\nДата: ${s.data.date}\nВремя: ${s.data.time}\nИмя: ${s.data.name}\nТелефон: ${phone}`);if(env.OWNER_ID)await send(env,env.OWNER_ID,`Новая запись #${ins.meta.last_row_id}\n${s.data.date} ${s.data.time}\n${svc.name}\nМастер: ${master?.name||"—"}\n${s.data.name} · ${phone}`);return;}catch(e){console.error("Booking rejected",e);await clear(env,id);return send(env,chat,"Это время уже занято или мастер не работает в выбранный день. Пожалуйста, выберите время заново: /book");}}
+return send(env,chat,"Чтобы записаться, нажмите /book.");}
+export default {async fetch(request,env){if(request.method==="GET")return new Response("BotBooking is running.");if(request.method!=="POST")return new Response("Method not allowed",{status:405});if(!env.BOT_TOKEN||!env.DB)return json({ok:false,error:"Missing BOT_TOKEN or DB binding"},500);if(env.WEBHOOK_SECRET&&request.headers.get("X-Telegram-Bot-Api-Secret-Token")!==env.WEBHOOK_SECRET)return json({ok:false,error:"Unauthorized"},401);try{const u=await request.json();if(u.callback_query){if(u.callback_query.data==="start:book"||u.callback_query.data==="start:mine")await tg(env,"answerCallbackQuery",{callback_query_id:u.callback_query.id});if(u.callback_query.data==="start:book")await begin(env,u.callback_query.message.chat.id,u.callback_query.from.id);else if(u.callback_query.data==="start:mine")await myBookings(env,{chat:u.callback_query.message.chat,from:u.callback_query.from});else await callback(env,u.callback_query);}else if(u.message)await message(env,u.message);return json({ok:true});}catch(e){console.error("BotBooking update failed",e);return json({ok:true});}}};
