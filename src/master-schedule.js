@@ -1,5 +1,5 @@
 const minutes = (value) => {
-  if (!/^([01]\\d|2[0-3]):[0-5]\\d$/.test(value || "")) throw new Error("INVALID_TIME");
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(value || "")) throw new Error("INVALID_TIME");
   const [h, m] = value.split(":").map(Number);
   return h * 60 + m;
 };
