@@ -1,0 +1,21 @@
+name: Validate BotBooking
+on:
+  push:
+    branches: [main, botbooking-integrated]
+  pull_request:
+    branches: [main]
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Check JavaScript syntax
+        run: node --experimental-default-type=module --check src/index.js && node --experimental-default-type=module --check src/master-schedule.js
+      - name: Check SQL migrations and booking constraints
+        run: python tests/test_migrations.py
