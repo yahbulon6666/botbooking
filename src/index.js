@@ -1,6 +1,6 @@
 const API = "https://api.telegram.org";
 const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
-const esc = (s = "") => String(s).replace(/[&&lt;&gt;"]/g, c => ({ "&": "&amp;", "&lt;": "&lt;", "&gt;": "&gt;", '"': "&quot;" }[c]));
+const esc = (s = "") => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "<", ">": ">", '"': "&quot;" }[c]));
 async function tg(token, method, body) {
   const r = await fetch(`${API}/bot${token}/${method}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   return r.json();
@@ -41,7 +41,7 @@ async function startBooking(env, chatId, userId) {
 async function chooseDate(env, chatId, userId, service) {
   const tz = env.TIMEZONE || "Europe/Prague";
   const rows = [];
-  for (let i=0;i&lt;8;i++) {
+  for (let i=0;i<8;i++) {
     const d = new Date(Date.now()+i*86400000);
     const date = localDate(d,tz);
     rows.push([{ text: i===0 ? "Сегодня" : i===1 ? "Завтра" : dateLabel(date,tz), callback_data: `day:${date}` }]);
@@ -57,10 +57,10 @@ async function chooseTime(env, chatId, userId, data, date) {
   const { results } = await env.DB.prepare("SELECT starts_at,ends_at FROM bookings WHERE substr(starts_at,1,10)=? AND status='confirmed'").bind(date).all();
   const busy = results || [];
   const slots = [];
-  for (let t=open;t+svc.duration_minutes&lt;=close;t+=step) {
+  for (let t=open;t+svc.duration_minutes<=close;t+=step) {
     const start = `${date}T${hm(t)}:00`;
     const end = `${date}T${hm(t+svc.duration_minutes)}:00`;
-    if (!busy.some(b => start &lt; b.ends_at && end &gt; b.starts_at)) slots.push(hm(t));
+    if (!busy.some(b => start < b.ends_at && end > b.starts_at)) slots.push(hm(t));
   }
   if (!slots.length) return send(env,chatId,"На этот день свободного времени нет. Выберите другую дату: /book");
   await saveSession(env,userId,"name",{service:svc.id,date});
@@ -98,7 +98,7 @@ async function ownerCommand(env, msg, command) {
   }
   if (msg.text.startsWith("/addservice ")) {
     const parts=msg.text.slice(11).split("|").map(x=>x.trim());
-    if (parts.length&lt;3 || !parts[0] || !Number(parts[2])) return send(env,chatId,"Формат: /addservice Название | Цена | Длительность_в_минутах");
+    if (parts.length<3 || !parts[0] || !Number(parts[2])) return send(env,chatId,"Формат: /addservice Название | Цена | Длительность_в_минутах");
     await env.DB.prepare("INSERT INTO services(name,price,duration_minutes) VALUES(?,?,?)").bind(parts[0],parts[1],Number(parts[2])).run();
     return send(env,chatId,"Услуга добавлена.");
   }
@@ -117,7 +117,7 @@ async function handleMessage(env,msg) {
   if (text.startsWith("/today") || text.startsWith("/services") || text.startsWith("/addservice") || text.startsWith("/cancel ")) return ownerCommand(env,msg,text.split(" ")[0]);
   const s=await session(env,userId);
   if (s.step==="name") {
-    if (text.length&lt;2 || text.length&gt;80) return send(env,chatId,"Напишите имя (от 2 до 80 символов).");
+    if (text.length<2 || text.length>80) return send(env,chatId,"Напишите имя (от 2 до 80 символов).");
     return saveSession(env,userId,"phone",{...s.data,name:text.trim()}).then(()=>send(env,chatId,"Оставьте номер телефона для подтверждения записи."));
   }
   if (s.step==="phone") {
@@ -127,7 +127,7 @@ async function handleMessage(env,msg) {
     if (!svc) { await clearSession(env,userId); return send(env,chatId,"Услуга не найдена. Начните заново: /book"); }
     const start=`${s.data.date}T${s.data.time}:00`;
     const end=`${s.data.date}T${hm(minutes(s.data.time)+svc.duration_minutes)}:00`;
-    const clash=await env.DB.prepare("SELECT id FROM bookings WHERE status='confirmed' AND starts_at &lt; ? AND ends_at &gt; ? LIMIT 1").bind(end,start).first();
+    const clash=await env.DB.prepare("SELECT id FROM bookings WHERE status='confirmed' AND starts_at < ? AND ends_at > ? LIMIT 1").bind(end,start).first();
     if (clash) { await clearSession(env,userId); return send(env,chatId,"К сожалению, это время уже заняли. Выберите другое: /book"); }
     const ins=await env.DB.prepare("INSERT INTO bookings(telegram_user_id,customer_name,phone,service_id,service_name,price,starts_at,ends_at) VALUES(?,?,?,?,?,?,?,?)").bind(String(userId),s.data.name,phone,svc.id,svc.name,svc.price,start,end).run();
     await clearSession(env,userId);
