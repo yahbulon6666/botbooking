@@ -22,7 +22,7 @@ Telegram appointment booking for a small business, built with Cloudflare Workers
 - `/absences MASTER_ID`
 - `/delabsence ABSENCE_ID`
 - `/addservice Name | Price | DurationMinutes`
-- `/services`, `/today`, `/cancel BOOKING_ID`
+- `/services`, `/today`, `/ondate YYYY-MM-DD`, `/cancel BOOKING_ID`
 
 Reasons for absence: `Выходной`, `Отпуск`, `Больничный`, `Другое`.
 
