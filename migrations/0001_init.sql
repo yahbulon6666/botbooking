@@ -1,7 +1,7 @@
 -- BotBooking D1 schema. Compatible with src/index.js.
 CREATE TABLE IF NOT EXISTS services (
  id INTEGER PRIMARY KEY AUTOINCREMENT,
- ame TEXT NOT NULL,
+ name TEXT NOT NULL,
  price REAL NOT NULL DEFAULT 0,
  duration_minutes INTEGER NOT NULL,
  active INTEGER NOT NULL DEFAULT 1
