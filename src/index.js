@@ -27,7 +27,7 @@ if(v.startsWith("master:")){const val=v.slice(7);if(val!=="any"&&!/^\d+$/.test(v
 if(v.startsWith("day:"))return chooseSlot(env,chat,id,s.data,v.slice(4));
 if(v==="back:master")return chooseMaster(env,chat,id,s.data.service);
 if(v==="back:date")return chooseDate(env,chat,id,s.data);
-if(v.startsWith("slot:")){const [,master,rawTime]=v.split(":");if(!/^\\d{4}$/.test(rawTime||""))return send(env,chat,"Ошибка выбора времени. Начните заново: /book");const time=rawTime.slice(0,2)+":"+rawTime.slice(2);await save(env,id,"name",{...s.data,master:Number(master),time});return send(env,chat,"Как вас зовут?");}
+if(v.startsWith("slot:")){const [,master,rawTime]=v.split(":");if(!/^\d{4}$/.test(rawTime||""))return send(env,chat,"Ошибка выбора времени. Начните заново: /book");const time=rawTime.slice(0,2)+":"+rawTime.slice(2);await save(env,id,"name",{...s.data,master:Number(master),time});return send(env,chat,"Как вас зовут?");}
 if(v.startsWith("mycancel:")){const bid=Number(v.slice(9));const r=await env.DB.prepare("UPDATE bookings SET status='cancelled' WHERE id=? AND telegram_user_id=? AND status='confirmed'").bind(bid,String(id)).run();return send(env,chat,r.meta?.changes?"Ваша запись отменена.":"Активная запись не найдена.");}
 }
 async function ownerCmd(env,msg,cmd){const chat=msg.chat.id;if(!owner(env,msg))return send(env,chat,"Команда доступна только владельцу.");
